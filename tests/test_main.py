@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from fastapi.exceptions import RequestValidationError
 
 from app.main import create_app
 
@@ -147,3 +148,95 @@ def test_streamed_job_body_is_limited_without_content_length(app, test_queue, jo
     assert response.status_code == 413
     assert response.json() == {"detail": "Job payload too large"}
     assert test_queue.empty()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"extra":' + "[" * 1200 + "0" + "]" * 1200 + "}",
+        '{"payment_reference":"PAY-123","amount":1e1000,"currency":"GBP","order_id":"ORD-001"}',
+        '{"payment_reference":"\\ud800","amount":2500,"currency":"GBP","order_id":"ORD-001"}',
+        '{"\\ud800":0}',
+    ],
+    ids=["deep-nesting", "overflowing-amount", "surrogate-reference", "surrogate-field-name"],
+)
+@pytest.mark.parametrize("existing_job", [False, True], ids=["empty-store", "populated-store"])
+def test_malformed_requests_return_422_without_changing_jobs(app, test_queue, job_data, body, existing_job):
+    worker = app.state.worker
+    stored_jobs = {}
+    if existing_job:
+        accepted = worker.submit(job_data)
+        stored_jobs[accepted["job_id"]] = worker.get_job(accepted["job_id"])
+
+    encoded_body = body.encode("utf-8")
+    assert len(encoded_body) < 4096
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/jobs", content=encoded_body, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail
+        for error in detail:
+            assert set(error) == {"loc", "type", "msg"}
+            assert error["loc"][0] == "body"
+            assert error["type"] and error["msg"]
+        json.dumps(response.json(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+        with worker._lock:
+            assert worker._jobs == stored_jobs
+            assert not worker._expires_at
+        with test_queue.mutex:
+            assert list(test_queue.queue) == list(stored_jobs.values())
+            assert test_queue.unfinished_tasks == len(stored_jobs)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Invalid café 注文 ✅", "Invalid café 注文 ✅"),
+        ("Invalid \ud800 reference \udfff", "Invalid \\ud800 reference \\udfff"),
+    ],
+    ids=["valid-unicode", "lone-surrogates"],
+)
+def test_validation_diagnostics_are_safe_utf8_json(app, text, expected):
+    @app.get("/test-validation-diagnostics")
+    def invalid_diagnostics():
+        raise RequestValidationError(
+            [{
+                "loc": ("body", text, 0),
+                "type": text,
+                "msg": text,
+                "input": object(),
+                "ctx": {"error": ValueError("internal diagnostic")},
+            }]
+        )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/test-validation-diagnostics")
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [{"loc": ["body", expected, 0], "type": expected, "msg": expected}]
+        }
+        json.dumps(response.json(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def test_standard_validation_diagnostics_preserve_documented_fields(client, job_data):
+    response = client.post("/jobs", json={**job_data, "amount": -1})
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [{
+            "loc": ["body", "amount"],
+            "type": "greater_than",
+            "msg": "Input should be greater than 0",
+        }]
+    }
+
+
+def test_non_validation_exceptions_are_not_concealed(app, client, job_data, monkeypatch):
+    def fail_submission(data):
+        raise ValueError("unexpected submission failure")
+
+    monkeypatch.setattr(app.state.worker, "submit", fail_submission)
+    with pytest.raises(ValueError, match="unexpected submission failure"):
+        client.post("/jobs", json=job_data)
