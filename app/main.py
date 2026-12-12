@@ -3,12 +3,19 @@ from queue import Full, Queue
 from time import monotonic
 from typing import Callable
 
-from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.body_limit import MAX_JOB_BODY_BYTES, JobBodyLimitRoute
 from app.job_queue import QUEUE_MAX_SIZE, get_status_retention_seconds
 from app.schemas import CreateJobRequest, JobAcceptedResponse, JobStatusResponse
 from app.worker import JobWorker, Processor, process_job
+
+
+def _safe_validation_text(value: str) -> str:
+    """Render lone surrogates as readable escapes, preserving valid Unicode."""
+    return value.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def create_app(
@@ -49,6 +56,25 @@ def create_app(
             "placeholder finished; no payment or business operation is performed."
         ),
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # Rejected input and exception context may be recursive or non-JSON values.
+        errors = [
+            {
+                "loc": [
+                    _safe_validation_text(part) if isinstance(part, str) else part
+                    for part in error["loc"]
+                ],
+                "type": _safe_validation_text(error["type"]),
+                "msg": _safe_validation_text(error["msg"]),
+            }
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
     app.state.worker = worker
     jobs_router = APIRouter(route_class=JobBodyLimitRoute)
 
